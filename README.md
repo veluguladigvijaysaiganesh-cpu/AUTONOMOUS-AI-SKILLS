@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # autonomous-ai-skills
 
 A workspace-scoped workflow skill for taking a plain prompt or idea through research, recommendations, planning, implementation, review, delivery, and (when approved) deployment. It includes local checkpoints, an action ledger, a hash-chained audit trail, token-range estimates, redaction, and a conservative shell policy check.
@@ -33,3 +34,6 @@ The `.aas/` directory stores `state.json` (current stage, round, estimate/reserv
 ## Commands
 
 See `python scripts/aas.py --help` and `python scripts/policy_check.py --help`. Policy checks are conservative: split shell chains, review commands, and run each part through the checker. A policy block cannot be overridden by user approval.
+=======
+# AUTONOMOUS-AI-SKILLS
+>>>>>>> 6090cae681cf412b15d77fa3650b64b11488bb54
