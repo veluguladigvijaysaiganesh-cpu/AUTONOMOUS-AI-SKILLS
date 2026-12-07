@@ -4,3 +4,4 @@
 
 - Initial workflow skill, local state/ledger/audit CLI, workspace policy checker, and pytest coverage.
 - testing diggi
+test diggi 2
