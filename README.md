@@ -1,39 +1,68 @@
-<<<<<<< HEAD
-# autonomous-ai-skills
+# Autonomous AI Skills
 
-A workspace-scoped workflow skill for taking a plain prompt or idea through research, recommendations, planning, implementation, review, delivery, and (when approved) deployment. It includes local checkpoints, an action ledger, a hash-chained audit trail, token-range estimates, redaction, and a conservative shell policy check.
+A modular, workspace-scoped agent skill pack for taking a plain prompt or engineering task through research, tool recommendations, policy/approval gates, scoped implementation, independent review, incident recovery, and controlled deployment.
+
+It pairs eight on-demand specialist role skills in `references/` with deterministic local tooling in `scripts/`: workspace checkpoints, an action ledger, a hash-chained audit log, token-range estimates, secret redaction, and a conservative shell policy checker.
+
+## Repository Structure
+
+```text
+autonomous-ai-skills/
+├── SKILL.md                  # Main agent entry point (five rules + role routing)
+├── references/
+│   ├── GUIDE.md              # Full operator guide, shared rules, handoffs & CLI usage
+│   ├── README.md             # Quick directory index for references/
+│   ├── orchestrator.md       # Multi-stage workflow routing, state machine & gates
+│   ├── research.md           # Discovery, safety triage, architecture & scoping
+│   ├── recommend.md          # Evidence-based plugin, MCP, skill & tool evaluation
+│   ├── approvals.md          # Action previews, exact-action binding & policy preflight
+│   ├── builder.md            # Incremental implementation, testing & Build Report
+│   ├── reviewer.md           # Independent diff inspection, findings & Review Decision
+│   ├── recovery.md           # Incident containment, state reconciliation & recovery
+│   └── deploy.md             # Release identity verification, rollout & live checks
+├── scripts/
+│   ├── aas.py                # Local state, checkpoints, ledger, audit chain & redaction
+│   └── policy_check.py       # Conservative workspace shell-command preflight guard
+└── tests/                    # Automated pytest coverage for scripts
+```
+
+Read [**references/GUIDE.md**](./references/GUIDE.md) for how the roles fit together, shared rules, canonical decision states, and worked examples.
 
 ## Install
 
-Copy this folder into the location used for custom agent skills, preserving its name and subfolders.
+Copy this repository folder into your agent platform's skills directory, keeping `SKILL.md`, `references/`, and `scripts/` together:
 
-- **Claude:** install as a Claude skill by placing the folder in the applicable Claude skills directory (for Claude Code, `.claude/skills/autonomous-ai-skills/` in the project or user skill directory). Claude discovers the `SKILL.md` entry point.
-- **Antigravity:** add the folder to the agent skills directory configured by your Antigravity installation and keep `SKILL.md`, `scripts/`, and `references/` together.
-- **Codex:** place the folder under `$CODEX_HOME/skills/autonomous-ai-skills/` (or the user skills directory configured for Codex). Restart or refresh the agent if the skill list is cached.
+- **Claude Code:** Place under `.claude/skills/autonomous-ai-skills/` (project or user skills directory). Claude discovers `SKILL.md` automatically.
+- **Google Antigravity:** Place under `.agents/skills/autonomous-ai-skills/` (workspace) or `~/.gemini/config/skills/autonomous-ai-skills/` (global).
+- **OpenAI Codex:** Place under `$CODEX_HOME/skills/autonomous-ai-skills/` and refresh/restart if the skill list is cached.
 
-From the skill folder, initialize state for a workspace:
+## Quick Start & Testing
+
+Initialize local state for a target workspace:
 
 ```sh
 python scripts/aas.py init --workspace /path/to/workspace
 ```
 
-Run all tests from this folder with one command:
+Preflight a shell command against workspace policy:
 
 ```sh
+python scripts/policy_check.py --command "python -m pytest -q" --cwd /path/to/workspace --workspace /path/to/workspace
+```
+
+Install the pinned test dependency and run all tests from the repository root:
+
+```sh
+python -m pip install -r requirements-test.lock
 python -m pytest -q
 ```
 
-Install the pinned test dependency with `python -m pip install -r requirements-test.lock`.
+## Privacy & Local State
 
-## Privacy
+This skill has no telemetry or network upload code. `scripts/aas.py` reads and writes only inside `<workspace>/.aas/` (`state.json` and `aas.db`) and hashes workspace-local input files only. `scripts/policy_check.py` resolves paths to enforce workspace boundaries without reading or modifying external files.
 
-This skill has no telemetry or network upload code. The state and ledger utilities read and write only inside the selected workspace, and hash contents only for workspace-local input files. The policy checker resolves paths to decide whether to block them, but does not read contents outside the workspace or write there. The tools do not read environment variables, retrieve credentials, or manage secret stores. Common secret-looking strings are redacted before local state, ledger, and audit persistence; pattern matching is not exhaustive, so keep secrets out of supplied paths and text.
-
-The `.aas/` directory stores `state.json` (current stage, round, estimate/reserve, file hashes, and open findings) and `aas.db` (action fingerprints and redacted payloads, checkpoints, decisions, redacted audit rows, and findings). These are local. To delete all skill-created state, remove the workspace's `.aas/` directory.
+Common secret patterns are redacted automatically before persisting state, ledger entries, or audit rows, though pattern matching is not exhaustive — always supply secrets via environment variables and keep them out of CLI arguments and workspace files. To remove all skill-created state from a project, delete `<workspace>/.aas/`.
 
 ## Commands
 
-See `python scripts/aas.py --help` and `python scripts/policy_check.py --help`. Policy checks are conservative: split shell chains, review commands, and run each part through the checker. A policy block cannot be overridden by user approval.
-=======
-# AUTONOMOUS-AI-SKILLS
->>>>>>> 6090cae681cf412b15d77fa3650b64b11488bb54
+See `python scripts/aas.py --help`, `python scripts/policy_check.py --help`, and [**references/GUIDE.md**](./references/GUIDE.md) for full CLI usage. A `policy_check.py` block cannot be overridden by user approval.
