@@ -5,9 +5,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import shutil
+import socket
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -69,6 +73,20 @@ def init(workspace: str | Path) -> None:
         );
         CREATE TABLE IF NOT EXISTS findings (
             id INTEGER PRIMARY KEY, detail TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS permissions (
+            id INTEGER PRIMARY KEY, subject TEXT NOT NULL, permission TEXT NOT NULL,
+            scope TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'granted',
+            created_at TEXT NOT NULL, revoked_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS review_cache (
+            file_path TEXT NOT NULL, file_hash TEXT NOT NULL, dep_hashes TEXT NOT NULL,
+            check_version TEXT NOT NULL, result TEXT NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY (file_path, check_version)
+        );
+        CREATE TABLE IF NOT EXISTS bugtests (
+            id INTEGER PRIMARY KEY, finding_id TEXT NOT NULL, test_path TEXT NOT NULL,
+            description TEXT NOT NULL, created_at TEXT NOT NULL
         );
         """)
 
@@ -167,15 +185,20 @@ def cmd_ledger_record(a) -> None:
     print(json.dumps({"recorded": True, "fingerprint": fp, "result": a.result}))
 
 
-def cmd_audit_add(a) -> None:
-    with connect(a.workspace) as cx:
+def audit_log(workspace: str | Path, actor: str, event: str, detail: str) -> str:
+    with connect(workspace) as cx:
         row = cx.execute("SELECT row_hash FROM audit ORDER BY id DESC LIMIT 1").fetchone()
         previous = row["row_hash"] if row else "0" * 64
-        fields = {"timestamp": now(), "actor": redact(a.actor), "event": redact(a.event),
-                  "detail": redact(a.detail), "previous_hash": previous}
+        fields = {"timestamp": now(), "actor": redact(actor), "event": redact(event),
+                  "detail": redact(detail), "previous_hash": previous}
         row_hash = digest(canonical(fields))
         cx.execute("INSERT INTO audit(timestamp,actor,event,detail,previous_hash,row_hash) VALUES(?,?,?,?,?,?)",
                    (fields["timestamp"], fields["actor"], fields["event"], fields["detail"], previous, row_hash))
+    return row_hash
+
+
+def cmd_audit_add(a) -> None:
+    row_hash = audit_log(a.workspace, a.actor, a.event, a.detail)
     print(json.dumps({"added": True, "hash": row_hash}))
 
 
@@ -237,6 +260,313 @@ def redact_tree(value):
     return value
 
 
+VALID_PERMISSIONS = ("file_read", "file_write", "network", "shell")
+
+
+def cmd_grant(a) -> None:
+    perm = a.permission.strip()
+    if perm not in VALID_PERMISSIONS:
+        raise ValueError(f"permission must be one of {VALID_PERMISSIONS}")
+    scope = str(working_folder(a.scope or a.workspace, a.workspace)) if perm in ("file_read", "file_write", "shell") else (a.scope or "least-privilege")
+    with connect(a.workspace) as cx:
+        cx.execute(
+            "INSERT INTO permissions(subject,permission,scope,status,created_at) VALUES(?,?,?,'granted',?)",
+            (redact(a.subject), perm, redact(scope), now()),
+        )
+    audit_log(a.workspace, "approvals", "grant", f"subject={a.subject} permission={perm} scope={scope}")
+    print(json.dumps({"granted": True, "subject": a.subject, "permission": perm, "scope": scope}))
+
+
+def cmd_revoke(a) -> None:
+    with connect(a.workspace) as cx:
+        if a.permission:
+            cur = cx.execute(
+                "UPDATE permissions SET status='revoked', revoked_at=? WHERE subject=? AND permission=? AND status='granted'",
+                (now(), a.subject, a.permission),
+            )
+        else:
+            cur = cx.execute(
+                "UPDATE permissions SET status='revoked', revoked_at=? WHERE subject=? AND status='granted'",
+                (now(), a.subject),
+            )
+        count = cur.rowcount
+    detail = f"subject={a.subject} permission={a.permission or 'all'} count={count}"
+    if getattr(a, "reason", None):
+        detail += f" reason={a.reason}"
+    audit_log(a.workspace, "approvals", "revoke", detail)
+    print(json.dumps({"revoked": count, "subject": a.subject, "permission": a.permission or "all"}))
+
+
+def cmd_permissions(a) -> None:
+    with connect(a.workspace) as cx:
+        if a.subject:
+            rows = cx.execute(
+                "SELECT subject, permission, scope, status, created_at, revoked_at FROM permissions WHERE subject=? ORDER BY id",
+                (a.subject,),
+            ).fetchall()
+        else:
+            rows = cx.execute(
+                "SELECT subject, permission, scope, status, created_at, revoked_at FROM permissions ORDER BY id"
+            ).fetchall()
+    print(json.dumps({"permissions": [dict(r) for r in rows]}))
+
+
+def evaluate_approval(
+    workspace: str | Path,
+    action_type: str,
+    payload: str,
+    cwd: str | Path,
+    files: list[str] | None = None,
+    *,
+    action_id: str = "APR-001",
+    approved_fingerprint: str | None = None,
+    decision: str | None = None,
+    approval_method: str = "prompt",
+    chat_reply: str | None = None,
+) -> dict:
+    """Enforce policy preflight, ledger binding, and fail-closed approval rules."""
+    import importlib.util
+    pc_path = Path(__file__).resolve().parent / "policy_check.py"
+    spec = importlib.util.spec_from_file_location("policy_check", pc_path)
+    pc_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pc_mod)
+
+    if action_type == "shell":
+        policy = pc_mod.check(payload, str(cwd), str(workspace))
+        if policy["decision"] == "block":
+            audit_log(workspace, "approvals", "policy_block", f"action_id={action_id} reason={policy['reason']}")
+            return {"allowed": False, "status": "policy_blocked", "reason": policy["reason"], "ran": False}
+
+    folder = working_folder(cwd, workspace)
+    hashes = input_hashes(files or [], workspace)
+    fp = fingerprint(action_type, payload, str(folder), hashes)
+
+    with connect(workspace) as cx:
+        rows = cx.execute("SELECT result FROM ops WHERE fingerprint=? ORDER BY id DESC", (fp,)).fetchall()
+    if rows:
+        if any(r["result"] == "fail" for r in rows):
+            return {"allowed": False, "status": "ledger_blocked", "fingerprint": fp, "ran": False}
+        return {"allowed": True, "status": "ledger_hit", "fingerprint": fp, "ran": False}
+
+    if approval_method == "none":
+        audit_log(workspace, "approvals", "denied", f"action_id={action_id} reason=no_approval_method")
+        return {"allowed": False, "status": "fail_closed", "reason": "no approval method available", "fingerprint": fp, "ran": False}
+
+    if approval_method == "chat":
+        expected_phrase = f"Approve {action_id}"
+        if not chat_reply or expected_phrase.lower() not in chat_reply.lower():
+            audit_log(workspace, "approvals", "denied", f"action_id={action_id} reason=missing_chat_approval_phrase")
+            return {"allowed": False, "status": "unapproved", "reason": f"reply with '{expected_phrase}' to approve", "fingerprint": fp, "ran": False}
+        decision = "approve"
+
+    if decision in ("deny", "cancel", "timeout", "unanswered", None):
+        event = "cancelled" if decision == "cancel" else "denied"
+        audit_log(workspace, "approvals", event, f"action_id={action_id} decision={decision or 'unanswered'} payload={payload}")
+        return {"allowed": False, "status": decision or "unanswered", "fingerprint": fp, "ran": False}
+
+    if approved_fingerprint is not None and approved_fingerprint != fp:
+        audit_log(workspace, "approvals", "denied", f"action_id={action_id} reason=fingerprint_mismatch")
+        return {"allowed": False, "status": "fingerprint_mismatch", "reason": "action changed after preview", "fingerprint": fp, "ran": False}
+
+    if decision == "approve":
+        audit_log(workspace, "approvals", "approved", f"action_id={action_id} payload={payload}")
+        return {"allowed": True, "status": "approved", "fingerprint": fp, "ran": True}
+
+    return {"allowed": False, "status": "invalid_decision", "fingerprint": fp, "ran": False}
+
+
+def cache_get(
+    workspace: str | Path, file_path: str, file_hash: str, dep_hashes: dict, check_version: str
+) -> dict | None:
+    with connect(workspace) as cx:
+        row = cx.execute(
+            "SELECT file_hash, dep_hashes, result FROM review_cache WHERE file_path=? AND check_version=?",
+            (file_path, check_version),
+        ).fetchone()
+    if not row:
+        return None
+    if row["file_hash"] == file_hash and row["dep_hashes"] == canonical(dep_hashes):
+        return json.loads(row["result"])
+    return None
+
+
+def cache_set(
+    workspace: str | Path, file_path: str, file_hash: str, dep_hashes: dict, check_version: str, result: dict
+) -> None:
+    with connect(workspace) as cx:
+        cx.execute(
+            "INSERT OR REPLACE INTO review_cache(file_path,file_hash,dep_hashes,check_version,result,created_at) VALUES(?,?,?,?,?,?)",
+            (file_path, file_hash, canonical(dep_hashes), check_version, canonical(redact_tree(result)), now()),
+        )
+
+
+def cache_clear(workspace: str | Path) -> int:
+    with connect(workspace) as cx:
+        cur = cx.execute("DELETE FROM review_cache")
+        return cur.rowcount
+
+
+def bugtest_add(workspace: str | Path, finding_id: str, test_path: str, description: str) -> None:
+    with connect(workspace) as cx:
+        cx.execute(
+            "INSERT INTO bugtests(finding_id,test_path,description,created_at) VALUES(?,?,?,?)",
+            (finding_id, test_path, redact(description), now()),
+        )
+
+
+def bugtest_list(workspace: str | Path) -> list[dict]:
+    with connect(workspace) as cx:
+        rows = cx.execute("SELECT * FROM bugtests ORDER BY id").fetchall()
+    return [dict(r) for r in rows]
+
+
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "informational": 4}
+
+
+def format_findings(findings: list[dict], limit: int = 5) -> list[str]:
+    """Merge duplicates, sort highest severity first, cap at limit, one compact line each."""
+    seen: set[tuple] = set()
+    unique: list[dict] = []
+    for f in sorted(findings, key=lambda x: SEVERITY_ORDER.get(str(x.get("severity", "medium")).lower(), 2)):
+        key = (f.get("check"), f.get("location"), f.get("expected"), f.get("actual"))
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+    lines: list[str] = []
+    for f in unique[:limit]:
+        snippet_lines = str(f.get("snippet", "")).splitlines()[:20]
+        snippet = "\\n".join(snippet_lines)
+        lines.append(
+            f"{f.get('id', 'REV-000')} | {f.get('check', 'review')} | {f.get('location', '?')} | "
+            f"{f.get('expected', '')} | {f.get('actual', '')} | {snippet} | {f.get('scope', 'local')}"
+        )
+    return lines
+
+
+TRANSIENT_RE = re.compile(r"(?i)\b(timeout|timed out|rate limit|429|503|temporarily unavailable|connection reset|locked|ebusy|eagain)\b")
+
+
+def classify_error(message: str) -> dict:
+    kind = "transient" if TRANSIENT_RE.search(message) else "deterministic"
+    fp = digest(re.sub(r"\d+", "#", message.strip().lower()))
+    return {"class": kind, "fingerprint": fp}
+
+
+def smart_retry(fn, *, sleep_fn=time.sleep, max_attempts: int = 3):
+    backoffs = [2, 4, 8]
+    last_exc = None
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            info = classify_error(str(exc))
+            if info["class"] == "deterministic" or attempt == max_attempts - 1:
+                raise
+            sleep_fn(backoffs[min(attempt, len(backoffs) - 1)])
+    raise last_exc
+
+
+def health_check(workspace: str | Path, required_tools: list[str] | None = None, port: int | None = None) -> dict:
+    root = Path(workspace).expanduser().resolve()
+    writable = root.is_dir() and os.access(root, os.W_OK)
+    state_ok = False
+    try:
+        state_read(root)
+        with connect(root) as cx:
+            cx.execute("SELECT 1").fetchone()
+        state_ok = True
+    except Exception:
+        state_ok = False
+    missing_tools = [t for t in (required_tools or []) if not shutil.which(t)]
+    port_free = True
+    if port is not None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            port_free = s.connect_ex(("127.0.0.1", port)) != 0
+    healthy = writable and state_ok and not missing_tools and port_free
+    return {
+        "healthy": healthy,
+        "workspace_writable": writable,
+        "state_valid": state_ok,
+        "missing_tools": missing_tools,
+        "port_free": port_free,
+    }
+
+
+def check_circuit_breaker(
+    round_num: int,
+    *,
+    heaviness: str = "ordinary",
+    finding_attempts: dict[str, int] | None = None,
+    open_counts_history: list[int] | None = None,
+    token_used: int = 0,
+    token_cap: int | None = None,
+    money_used: float = 0.0,
+    money_cap: float | None = None,
+    round_cap: int | None = None,
+) -> dict:
+    cap = round_cap if round_cap is not None else (12 if heaviness == "heavy" else 8)
+    if round_num >= cap:
+        return {"tripped": True, "reason": f"round cap reached ({round_num}/{cap})", "suggested_next_step": "Review open findings and adjust scope or cap."}
+    for fid, attempts in (finding_attempts or {}).items():
+        if attempts >= 3:
+            return {"tripped": True, "reason": f"finding {fid} failed {attempts} fix attempts", "suggested_next_step": f"Inspect root cause of {fid} manually."}
+    hist = open_counts_history or []
+    if len(hist) >= 3 and hist[-1] >= hist[-2] >= hist[-3] and hist[-1] > 0:
+        return {"tripped": True, "reason": "findings did not drop for 3 consecutive rounds", "suggested_next_step": "Change approach or roll back to last checkpoint."}
+    if token_cap is not None and token_used >= token_cap:
+        return {"tripped": True, "reason": f"token cap reached ({token_used}/{token_cap})", "suggested_next_step": "Increase token cap or summarize remaining work."}
+    if money_cap is not None and money_used >= money_cap:
+        return {"tripped": True, "reason": f"money cap reached ({money_used}/{money_cap})", "suggested_next_step": "Increase budget cap or deliver current checkpoint."}
+    return {"tripped": False, "reason": None, "suggested_next_step": None}
+
+
+def pre_commit_secret_scan(workspace: str | Path) -> dict:
+    import importlib.util
+    ss_path = Path(__file__).resolve().parent / "secret_scan.py"
+    spec = importlib.util.spec_from_file_location("secret_scan", ss_path)
+    ss_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ss_mod)
+    return ss_mod.scan_all(workspace)
+
+
+def deploy_gate(
+    workspace: str | Path,
+    destination: str,
+    *,
+    action_type: str = "deploy",
+    confirmed: bool = False,
+    decision: str = "deny",
+    approval_method: str = "prompt",
+    chat_reply: str | None = None,
+) -> dict:
+    """Enforce secret scan, explicit confirmation, approval gate, and audit logging before delivery/deploy/push."""
+    scan = pre_commit_secret_scan(workspace)
+    if not scan["clean"]:
+        audit_log(workspace, "deploy", "deploy_blocked", f"destination={destination} reason=secret_scan_failed count={len(scan['findings'])}")
+        return {"allowed": False, "status": "secret_blocked", "findings": scan["findings"], "ran": False}
+
+    if not confirmed:
+        audit_log(workspace, "deploy", "denied", f"destination={destination} reason=no_explicit_confirmation")
+        return {"allowed": False, "status": "confirmation_required", "ran": False}
+
+    gate = evaluate_approval(
+        workspace,
+        action_type,
+        f"{action_type}:{destination}",
+        workspace,
+        action_id=f"DEP-{destination}",
+        decision=decision,
+        approval_method=approval_method,
+        chat_reply=chat_reply,
+    )
+    if not gate["allowed"]:
+        return gate
+
+    audit_log(workspace, "deploy", "release", f"destination={destination} action_type={action_type} status=approved")
+    return {"allowed": True, "status": "deployed", "destination": destination, "ran": True}
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -256,6 +586,9 @@ def parser() -> argparse.ArgumentParser:
     add("audit-verify", cmd_audit_verify, **{"--workspace": {"required": True}})
     add("estimate", cmd_estimate, **{"--task-type": {"required": True}, "--heaviness": {"required": True}, "--workspace": {}})
     add("redact", lambda a: print(redact(a.text)), **{"--text": {"required": True}})
+    add("grant", cmd_grant, **{"--workspace": {"required": True}, "--subject": {"required": True}, "--permission": {"required": True}, "--scope": {}})
+    add("revoke", cmd_revoke, **{"--workspace": {"required": True}, "--subject": {"required": True}, "--permission": {}, "--reason": {}})
+    add("permissions", cmd_permissions, **{"--workspace": {"required": True}, "--subject": {}})
     return p
 
 

@@ -41,14 +41,22 @@ def test_blocks_absolute_outside_path(workspace):
     result = check(f"cat {outside}", workspace)
     assert result["decision"] == "block"
 
-def test_blocks_symlink_escape(workspace):
+def test_blocks_symlink_escape(workspace, monkeypatch):
     outside = workspace.parent / "outside"
     outside.mkdir()
     link = workspace / "project" / "escape"
+    target = link / "secret.txt"
     try:
         link.symlink_to(outside, target_is_directory=True)
     except (OSError, NotImplementedError):
-        pytest.skip("Symlink creation unavailable on this platform")
+        original_resolve = Path.resolve
+
+        def fake_resolve(self, *args, **kwargs):
+            if self == target or str(self).endswith(("escape/secret.txt", "escape\\secret.txt")):
+                return outside / "secret.txt"
+            return original_resolve(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", fake_resolve)
     result = check("cat escape/secret.txt", workspace)
     assert result["decision"] == "block"
 

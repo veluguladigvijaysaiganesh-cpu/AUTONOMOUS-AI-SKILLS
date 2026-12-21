@@ -21,8 +21,11 @@ autonomous-ai-skills/
 │   ├── recovery.md           # Incident containment, state reconciliation & recovery
 │   └── deploy.md             # Release identity verification, rollout & live checks
 ├── scripts/
-│   ├── aas.py                # Local state, checkpoints, ledger, audit chain & redaction
-│   └── policy_check.py       # Conservative workspace shell-command preflight guard
+│   ├── aas.py                # Local state, checkpoints, ledger, audit chain, permissions & recovery
+│   ├── policy_check.py       # Conservative workspace shell-command preflight guard
+│   ├── index.py              # Static SQLite file/dependency index and change tracker
+│   ├── checks.py             # Deterministic check runner (lint, types, tests, build, env, contract, smoke)
+│   └── secret_scan.py        # Secret scanner for code, config, logs, and git history
 └── tests/                    # Automated pytest coverage for scripts
 ```
 

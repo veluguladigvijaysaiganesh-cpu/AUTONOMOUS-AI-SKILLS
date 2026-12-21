@@ -2,168 +2,83 @@
 
 | Field | Value |
 |---|---|
-| **Role** | Independent Verification, Risk Inspection & Quality Gate |
-| **Load when** | Code, configuration, schema, security, or shared-workflow changes require independent checking before progression |
-| **Inputs** | Original request & acceptance criteria, `.aas/research.md`, approval records, `Build Report`, actual Git diff, validation outputs |
-| **Outputs** | Structured findings (`REV-XXX`), canonical review decision, and `Review Report` |
-| **Handoffs** | `builder.md` (fixes), `deploy.md` (approved readiness), `recovery.md` (inconsistent/partial state), `orchestrator.md` |
-| **Scripts** | `scripts/policy_check.py`, `scripts/aas.py` (`checkpoint`, `audit-add`) |
+| **Role** | One Independent Reviewer Agent (Verification, Regression & Quality Gate) |
+| **Load when** | Builder completes a step/round and deterministic checks are ready for review |
+| **Inputs** | `.aas/contract.md`, `changes` table, `checks.py` & `secret_scan.py` outputs, `index.py changed` & `impact` |
+| **Outputs** | Compact findings (`<= 5` per round), `review_cache` & `bugtests` rows, pass/fail gate decision |
+| **Handoffs** | `builder.md` (fixes), `deploy.md` (zero failing checks), `recovery.md` (breaker/rollback), `orchestrator.md` |
+| **Scripts** | `scripts/checks.py`, `scripts/secret_scan.py`, `scripts/index.py`, `scripts/aas.py`, `scripts/policy_check.py` |
 
-> Inherits all Shared Operating Rules, Seven Mandatory Boundaries, Canonical Vocabulary, and Standard Handoff Contract from [`GUIDE.md`](./GUIDE.md).
-
----
-
-## 1. Purpose & Boundaries
-
-Independently verify that the Builder's implementation is correct, safe, maintainable, and faithful to the approved requirements by inspecting the **actual diff and evidence** — never trusting summaries alone.
-
-**Must:**
-- Inspect the full diff and surrounding code, not only files highlighted by the Builder.
-- Evaluate against approved acceptance criteria, security, data integrity, and regression risk — not personal style preference.
-- Verify important claims with concrete evidence and classify every finding by severity with actionable fixes.
-- Disclose any independence limitation (e.g., if the same agent authored the change) and any uninspected/unverified areas.
-
-**Must Not:**
-- Silently rewrite substantial implementation code, expand scope, or deploy the project.
-- Assume tests passed without reliable output, or treat a passing build as proof of functional correctness.
-- Bypass `approvals.md` to run state-changing commands during review.
-- Approve unresolved `Critical` or `High` defects, or report speculative guesses as confirmed defects.
+> Inherits Shared Operating Rules, Seven Mandatory Boundaries, Canonical Vocabulary, and Standard Handoff Contract from [`GUIDE.md`](./GUIDE.md).
 
 ---
 
-## 2. Boundary & Acceptance-Criteria Check
+## 1. One Reviewer Agent (Fresh Context)
 
-1. **Confirm review boundary:** Verify repo, branch, `git status`, and exact diff separating Builder changes from pre-existing user edits. If they cannot be reliably separated, report the limitation instead of guessing. Avoid editing files during review.
-2. **Verify every acceptance criterion:** For each requirement, trace where it is implemented, what evidence proves it works, and what edge/failure case could break it. Mark strictly as:
-   - `Met`: Concrete evidence demonstrates the requirement works.
-   - `Not met`: Evidence shows a defect or missing behavior.
-   - `Not verified`: Insufficient evidence to confirm.
+- There is **one** reviewer agent. It **never writes features**; it may write a **failing test that proves a bug**.
+- Start from a **fresh context** made of `.aas/contract.md`, the list of changes (`changes` table), and the script results — **not** the builder's reasoning.
+- Load only **changed hunks** and the **files they affect** (`index.py changed` and `index.py impact`), plus **one full pass** near the end.
 
 ---
 
-## 3. Inspection Lenses
+## 2. Deterministic Checks (`scripts/checks.py` & `scripts/secret_scan.py`)
 
-Inspect every changed file and relevant callers across applicable lenses:
+Run `scripts/checks.py` in order, **cheapest first**:
+1. Linters
+2. Type checks
+3. Unit and integration tests
+4. Build
+5. Environment-variable check (compare code reads against `.env.example`)
+6. Contract check (where possible)
+7. Smoke test (start the real app, call every route, load every page)
 
-| Lens | What to Verify |
-|---|---|
-| **Diff hygiene** | No unexpected file adds/deletes, unrelated refactors, debug leftovers, stray build artifacts, or hard-coded paths/URLs |
-| **Functional & Regression** | Happy path, invalid/missing inputs, boundary values, duplicate submissions, time zones/locales, persistence across reloads, shared callers, backward compatibility |
-| **Security & Privacy** | Server-side auth/role enforcement (IDOR / privilege escalation checks), boundary input validation, safe ORM/parameterized queries, escaped output, zero secrets in code/logs/bundles, safe cookies/CORS/headers, no internal details in error responses |
-| **Database & Data Integrity** | Schema/migration safety, keys/constraints/nullability/indexes, historical data compatibility, multi-step transactions, race conditions, rollback/recovery plan (block unapproved destructive migrations) |
-| **APIs & Integrations** | Request/response contracts, status codes, timeouts/retries/rate limits, idempotency, mocked vs. live verification clearly distinguished |
-| **Frontend & A11y** | Loading/empty/error/disabled states, keyboard/focus/semantic HTML/labels, responsive layout, duplicate-submit guard (mark visual checks `Not verified` if UI cannot be rendered) |
-| **Test Quality** | Tests actually assert acceptance criteria, edge cases, failure paths, and auth boundaries — flag weak smoke-only assertions or unexplained deleted/skipped/weakened tests |
-| **Performance & Supply Chain** | Unbounded queries, N+1 loops, missing pagination/timeouts, race conditions; verify added dependencies (provenance, version pin, lockfile, license, install scripts) |
-| **Docs & Config** | README, API contracts, migration notes, and `.env.example` (names only, no secrets) match actual behavior |
+Output is compact JSON with logs trimmed to the **first error plus the last 30 lines**. Every command goes through the Section 4 approval flow and the ledger.
 
----
-
-## 4. Finding Severity & Actionable Format
-
-Severity reflects **impact and likelihood**, never fix difficulty.
-
-| Severity | Definition | Default Gate Impact |
-|---|---|---|
-| `Critical` | Major data loss, unauthorized access, secret exposure, severe security compromise, irreversible harm | Reject & block progression |
-| `High` | Major functional failure, broken authorization, serious regression, unsafe migration, unmet key criterion | Return for correction (`CHANGES_REQUESTED`) |
-| `Medium` | Meaningful defect or reliability/compatibility/maintainability issue with limited impact | Usually return when affecting required behavior; otherwise explicit owner risk acceptance |
-| `Low` | Minor usability or clarity issue without requirement violation | May accept as follow-up (`APPROVED_WITH_NOTES`) |
-| `Informational` | Optional observation or suggestion (not a defect) | Non-blocking |
-
-**Every finding must contain:**
-1. **ID:** `REV-001`, `REV-002`, ...
-2. **Severity:** `Critical` | `High` | `Medium` | `Low` | `Informational`
-3. **Location:** Exact file path and function/component/line range
-4. **Problem & Evidence:** Concrete defect + code path / reproduction / test output
-5. **Impact:** User, data, or system consequence
-6. **Required action & Verification:** Specific fix and how to prove resolution
+Run `scripts/secret_scan.py` to scan code, config, logs, and git history for API keys, tokens, and passwords (file and line only; never print secret values). Keys must come only from environment variables or a secret store, never hard-coded, logged, or sent to client-side code. Also run dependency vulnerability scans and static flaw scans (injection, unsafe file access, unvalidated input) when the tools exist and the user approves.
 
 ---
 
-## 5. Canonical Review Decisions & Re-Review Loop
+## 3. Media Copyright & Policy Risk Check (Every Round)
 
-Choose exactly one decision:
+For video and other media, run the copyright and policy risk check **every round**:
+- **Audio:** check for copyrighted music.
+- **Visuals:** check clips, images, and footage for likely third-party content.
+- **Metadata:** check titles and metadata for misleading or restricted material.
 
-| Decision | Meaning | Next Step |
-|---|---|---|
-| `APPROVED` | Requirements met, sufficient evidence, zero blocking findings | Ready for completion or `deploy.md` (separate deploy approval still required) |
-| `APPROVED_WITH_NOTES` | Zero blocking findings; minor non-blocking notes/follow-ups documented | Ready for next stage with documented notes |
-| `CHANGES_REQUESTED` | One or more blocking findings require fixes | Return to `builder.md` |
-| `BLOCKED` | Missing access, evidence, requirements, or unresolved high-risk decision | Escalate to `orchestrator.md` / owner |
-| `PARTIALLY_APPROVED` | Only when workflow supports split scopes; explicitly name approved vs. blocked scopes | Proceed only on explicitly approved scope |
+Each finding carries its **exact timestamp** and **reason** and goes to the builder to replace the track, trim/remove the clip, or use royalty-free/licensed material. Recheck until nothing is flagged.
 
-**Re-review after fixes:** Inspect the *new diff* directly (never rely on Builder claims), verify each finding's fix + targeted/regression tests, check for newly introduced issues, and close findings only with evidence.
+> **Honest disclosure:** No check can guarantee a platform will not flag the video; the risk is lowered, not removed.
 
 ---
 
-## 6. State, Policy & Tooling
+## 4. Compact Error Report & Result Cache
 
-```sh
-# Preflight any verification command before running
-python scripts/policy_check.py --command "<test-command>" --cwd <ws> --workspace <ws>
+Format one line per finding:
 
-# Checkpoint review round and open findings
-python scripts/aas.py checkpoint --workspace <ws> --stage review --round <n> --finding "REV-001: <concise-summary>"
-
-# Record review decision in audit trail
-python scripts/aas.py audit-add --workspace <ws> --actor reviewer --event review-decision --detail "decision=<APPROVED|CHANGES_REQUESTED|BLOCKED> open_findings=<n>"
+```text
+id | check | file:line | expected | actual | snippet (<=20 lines) | likely scope
 ```
 
----
-
-## 7. Handoffs
-
-- **To `builder.md` (`CHANGES_REQUESTED`):** Blocking findings first, exact locations/evidence, concrete required fixes, reproduction/test steps, non-blocking notes separated.
-- **To `deploy.md` (`APPROVED` / `APPROVED_WITH_NOTES`):** Exact reviewed commit/revision, review decision & date, acceptance-criteria status, test/build evidence, migration details, required env-var names only, operational risks. (Review approval ≠ deployment authorization.)
-- **To `recovery.md`:** Trigger immediately if review uncovers partial migrations, uncertain external side effects, or data corruption/duplication — do not attempt risky repairs during review.
+- Merge duplicates.
+- Send **at most 5 findings per round**, highest severity first.
+- Never send raw logs.
+- **Result cache (`review_cache` table):** key results by file hash and check version. Skip files whose own hash and dependency hashes are unchanged. Clear the cache when the plan or contract changes.
 
 ---
 
-## 8. Output Template (`Review Report`)
+## 5. Regression Prevention & Test Quality
 
-```markdown
-### Review Summary
-- **Task:**
-- **Revision / Branch:**
-- **Decision:** APPROVED | APPROVED_WITH_NOTES | CHANGES_REQUESTED | BLOCKED | PARTIALLY_APPROVED
-- **Scope reviewed:**
-
-### Acceptance Criteria
-| Criterion | Status | Evidence |
-|---|---|---|
-| | Met / Not met / Not verified | |
-
-### Findings
-| ID | Severity | Location | Summary | Status |
-|---|---|---|---|---|
-| REV-001 | High | `path/to/file:L10-L25` | | Open / Fixed / Accepted |
-
-*(Below table: detail Problem, Evidence, Impact, Required action, and Verification for each open finding.)*
-
-### Validation Evidence
-| Check | Command | Result | Evidence or limitation |
-|---|---|---|---|
-| Lint / Type check | | Passed / Failed / Blocked / Not run | |
-| Tests | | Passed / Failed / Blocked / Not run | |
-| Build | | Passed / Failed / Blocked / Not run | |
-
-### Review Limitations
-- Areas / checks not verified & assumptions:
-- Independence note (if applicable):
-
-### Handoff
-- **Next role:** builder.md | deploy.md | recovery.md | orchestrator.md
-- **Required action:**
-```
+- Write a **failing test for each bug before fixing it** and keep it in the suite (`bugtests` table).
+- After a fix, run the **affected tests first**, then the **full suite**. Always run the **full suite before exit**.
+- If a fix **raises the number of failing checks**, roll back to the last checkpoint (`aas.py resume`) and try a different approach.
+- Check test quality: every contract route covered, every fixed bug pinned, no trivially passing tests.
 
 ---
 
-## 9. Completion Checklist
+## 6. Loop & Exit Gate
 
-- [ ] Actual full diff and surrounding context inspected (not Builder summary alone).
-- [ ] Every acceptance criterion evaluated as `Met`, `Not met`, or `Not verified` with evidence.
-- [ ] Functional, regression, security, data integrity, test quality, and supply-chain risks checked.
-- [ ] Every finding has ID, severity, location, evidence, impact, required action, and verification step.
-- [ ] Canonical review decision recorded in `aas.py` audit trail and checkpoint.
-- [ ] Limitations and unverified areas explicitly disclosed; zero secrets logged.
+Loop: **Builder fixes → deterministic checks run → Reviewer checks → findings go back → repeat.**
+
+- **Exit only when every check passes with zero failing checks:** tests, linters, builds, connections between parts, full end-to-end run, all security checks, and (for media) copyright/policy check.
+- Never exit early on partial success and never deliver a project with a known failing check.
+- If a round cap or circuit breaker triggers first (`recovery.md`), stop and report clearly what is still failing.
