@@ -7,7 +7,7 @@
 | **Inputs** | Proposed exact action, workspace root, prior stage context (`research.md`, `recommend.md`, `contract.md`) |
 | **Outputs** | Policy result (`allow`/`block`), `ACTION PREVIEW`, pending actions list, ledger & audit entries, final plan/contract approval |
 | **Handoffs** | `orchestrator.md`, `builder.md`, `reviewer.md`, `recovery.md`, `deploy.md` |
-| **Scripts** | `scripts/policy_check.py`, `scripts/aas.py` (`ledger-check`, `ledger-record`, `audit-add`, `redact`, `grant`, `revoke`) |
+| **Scripts** | `scripts/policy_check.py`, `scripts/aas.py` (`approve`, `ledger-check`, `ledger-record`, `audit-add`, `redact`, `grant`, `revoke`, `permissions`) |
 
 > Inherits Shared Operating Rules, Seven Mandatory Boundaries, Canonical Vocabulary, and Standard Handoff Contract from [`GUIDE.md`](./GUIDE.md).
 
@@ -49,7 +49,7 @@ python scripts/policy_check.py --command "<single-command>" --cwd <resolved-cwd>
 
 ## 3. Ledger Fingerprint & Exact-Action Binding
 
-Bind each approval to the exact preview using the Section 1 ledger fingerprint (`scripts/aas.py ledger-check`):
+Bind each approval to the exact preview using the ledger fingerprint (`scripts/aas.py ledger-check`):
 - Fingerprint covers `action_type`, `payload`, `working_folder`, and `input_hashes`.
 - **Any change** to the command, arguments, folder, target, or environment invalidates the approval and requires a **new preview and new approval**.
 - **Ledger `hit`:** Nothing runs, so nothing needs approving again. Never ask for the same approval twice in a row.
@@ -100,7 +100,7 @@ Choices: [Approve this action] [Deny] [Cancel task]
 ## 6. Fail Closed
 
 - If the AI tool cannot show approval prompts, **do not run the action**.
-- Offer the documented alternative: the user replies in chat with an approval phrase that includes the action ID (for example: `Approve APR-001`).
+- Offer the documented alternative: the user replies in chat with exactly `Approve <ACTION-ID>` (for example: `Approve APR-001`). Anything else — negations, other IDs, bundled IDs, "looks good" — is not approval.
 - If even that is impossible (or on denial, cancellation, timeout, or ambiguous reply), **run nothing**.
 
 ---
@@ -120,11 +120,19 @@ Choices: [Approve this action] [Deny] [Cancel task]
 - Keep a visible list of pending actions (`pending_actions` / `ACTION PREVIEW` queue) until each is approved, denied, cancelled, or blocked.
 
 ```sh
-python scripts/aas.py ledger-check --workspace <ws> --action-type shell --payload "<cmd>" --cwd <ws>
-python scripts/aas.py audit-add --workspace <ws> --actor approvals --event <approved|denied|cancelled|install|grant|revoke|policy_block> --detail "<redacted-detail>"
+# One call enforces policy preflight, ledger, the user's decision, fingerprint binding, and audit (exit 1 = do not run)
+python scripts/aas.py approve --workspace <ws> --action-type shell --payload "<cmd>" --cwd <ws> --action-id APR-001 --decision <user's answer: approve|deny|cancel|timeout>
+python scripts/aas.py approve --workspace <ws> --action-type shell --payload "<cmd>" --cwd <ws> --action-id APR-001 --method chat --chat-reply "<user's literal reply>"
+
+# After running an approved action, record the outcome so it is never repeated blindly
 python scripts/aas.py ledger-record --workspace <ws> --action-type shell --payload "<cmd>" --cwd <ws> --result <success|fail>
+
+# Manual audit entries (installs, grants, revokes are logged automatically by grant/revoke)
+python scripts/aas.py audit-add --workspace <ws> --actor approvals --event <install|policy_block|...> --detail "<redacted-detail>"
 python scripts/aas.py revoke --workspace <ws> --subject <plugin-or-agent> [--permission <perm>]
 ```
+
+Pass `--decision` only as the user's actual answer; the default (`unanswered`) fails closed.
 
 ---
 

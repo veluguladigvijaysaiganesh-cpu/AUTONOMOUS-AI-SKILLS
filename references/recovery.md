@@ -7,7 +7,7 @@
 | **Inputs** | Workspace state (`.aas/state.json`, `.aas/aas.db`), error logs (redacted), round/finding history |
 | **Outputs** | Health report, error fingerprint & retry decision, checkpoint/rollback, breaker report, safe fallback |
 | **Handoffs** | `approvals.md`, `builder.md`, `reviewer.md`, `deploy.md`, `orchestrator.md` |
-| **Scripts** | `scripts/aas.py` (`health_check`, `classify_error`, `smart_retry`, `check_circuit_breaker`, `checkpoint`, `resume`, `audit-add`) |
+| **Scripts** | `scripts/aas.py` (`health`, `classify-error`, `breaker`, `checkpoint`, `resume`, `audit-add`) |
 
 > Inherits Shared Operating Rules, Seven Mandatory Boundaries, Canonical Vocabulary, and Standard Handoff Contract from [`GUIDE.md`](./GUIDE.md).
 
@@ -15,19 +15,19 @@
 
 ## 1. Health Checks (Before Each Stage & During Loop)
 
-Run `aas.health_check` before each stage and during the build-review loop to verify:
+Run `python scripts/aas.py health --workspace <ws> [--tool <name> ...] [--port <n>]` before each stage and during the build-review loop (exit `1` = unhealthy). It verifies items 1–3 and 5; items 4 and 6 need approved commands (install check, smoke request):
 1. Workspace is writable
 2. State (`.aas/state.json` and `.aas/aas.db`) is valid
-3. Required tools are present
+3. Required tools are present (`--tool`)
 4. Dependencies are installed
-5. Target ports are free (when starting a server)
+5. Target ports are free when starting a server (`--port`)
 6. Application answers health/smoke requests (when running)
 
 ---
 
 ## 2. Smart Retry & Error Fingerprinting
 
-Fingerprint every error (`digest` of error class + normalized message) and classify it:
+Fingerprint and classify every error with `python scripts/aas.py classify-error --message "<redacted error>"`:
 - **Transient errors** (network timeout, rate limit, locked file): retry with exponential backoff **2s, 4s, 8s** at most **3 times**.
 - **Deterministic errors** (syntax error, type error, missing symbol, policy block, assertion failure): **never repeat the same action** — force a changed approach.
 
@@ -43,7 +43,7 @@ Fingerprint every error (`digest` of error class + normalized message) and class
 
 ## 4. Circuit Breaker (Default Caps — User-Configurable)
 
-Stop the loop immediately when any breaker condition triggers:
+Check after every round with `python scripts/aas.py breaker --round <n> --heaviness <light|ordinary|heavy> [--attempt REV-001=<n>] [--history <c1,c2,c3>] [--token-used/--token-cap] [--money-used/--money-cap]` (exit `1` = tripped). Stop the loop immediately when any breaker condition triggers:
 - The **same finding fails 3 fix attempts**
 - **Findings do not drop for 3 consecutive rounds**
 - **Round cap is reached:** `8` for `light` and `ordinary` work, `12` for `heavy` work

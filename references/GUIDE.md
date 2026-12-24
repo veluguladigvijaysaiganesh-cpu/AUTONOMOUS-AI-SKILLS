@@ -129,10 +129,12 @@ Use these exact labels across all skills, handoffs, and reports so roles stay sy
 |---|---|
 | **Safety Triage** (`research.md`) | `PROCEED` · `CLARIFY` · `REFUSE` |
 | **Policy Preflight** (`scripts/policy_check.py`) | `allow` · `block` |
-| **Approval Gate** (`approvals.md`) | `ALLOW` · `ASK` · `BLOCK` · `INVALID` |
+| **Approval Gate** (`approvals.md`, `aas.py approve`) | allowed: `approved` · `ledger_hit` — not allowed: `policy_blocked` · `ledger_blocked` · `fingerprint_mismatch` · `unanswered` · `deny` · `cancel` · `timeout` · `fail_closed` · `unapproved` |
+| **Deterministic Checks** (`checks.py`) | `passed` · `failed` · `blocked` (not approved / ledger failure) · `skipped` (tool or runner missing) |
+| **Release Gate** (`aas.py deploy-gate`) | `release_approved` · `secret_blocked` · `confirmation_required` · (approval-gate statuses) |
 | **Validation Checks** (`builder.md`, `reviewer.md`) | `Passed` · `Failed` · `Blocked` · `Not run` |
 | **Acceptance Criteria** (`builder.md`, `reviewer.md`) | `Met` · `Not met` · `Not verified` |
-| **Review Decision** (`reviewer.md`, `orchestrator.md`, `deploy.md`) | `APPROVED` · `APPROVED_WITH_NOTES` · `CHANGES_REQUESTED` · `BLOCKED` · `PARTIALLY_APPROVED` |
+| **Review Decision** (`reviewer.md`, `orchestrator.md`, `deploy.md`) | `APPROVED` (checks `passed: true`, secret scan clean, zero open findings) · `APPROVED_WITH_NOTES` · `CHANGES_REQUESTED` · `BLOCKED` · `PARTIALLY_APPROVED` |
 | **Finding Severity** (`reviewer.md`) | `Critical` · `High` · `Medium` · `Low` · `Informational` |
 | **Operation Outcome** (`recovery.md`) | `Not started` · `Failed before effect` · `Succeeded` · `Partially succeeded` · `Unknown` |
 | **Incident Severity** (`recovery.md`) | `Critical` · `High` · `Medium` · `Low` |
@@ -163,24 +165,26 @@ Stop conditions:
 
 ---
 
-## 6. Local State & Policy CLI Reference
+## 6. Script CLI Reference
 
-The repository ships two deterministic Python helpers in `scripts/`. All state writes automatically redact common secret patterns, but keep secrets out of CLI arguments anyway.
+Every helper is a CLI subcommand, so agents never need inline `python -c` (which `policy_check.py` blocks). All commands print one JSON object; gate-style commands exit `1` when the action is not allowed. State writes redact common secret patterns, but keep secrets out of CLI arguments anyway.
 
-### 6.1 `scripts/aas.py` — State, Checkpoints, Ledger, Audit & Estimates
+### 6.1 `scripts/aas.py` — State, Ledger, Audit, Approvals, Recovery
 
-| Command | Purpose & Example |
+| Command | Purpose |
 |---|---|
-| `init` | Create `.aas/state.json` and `.aas/aas.db`: `python scripts/aas.py init --workspace <ws>` |
-| `status` | Inspect current stage, round, open findings, estimate, and reserve: `python scripts/aas.py status --workspace <ws>` |
-| `checkpoint` | Persist stage, round, file hashes, and open findings: `python scripts/aas.py checkpoint --workspace <ws> --stage build --round 1 --file <ws>/app.py --finding "add edge test"` |
-| `resume` | Restore the latest saved checkpoint into `state.json`: `python scripts/aas.py resume --workspace <ws>` |
-| `ledger-check` | Check if an identical action succeeded (`hit`), previously failed (`blocked`), or is new (`miss`): `python scripts/aas.py ledger-check --workspace <ws> --action-type shell --payload "python -m pytest -q" --cwd <ws>` |
-| `ledger-record` | Record action outcome (`success` or `fail`): `python scripts/aas.py ledger-record --workspace <ws> --action-type shell --payload "python -m pytest -q" --cwd <ws> --result success` |
-| `audit-add` | Append a hash-chained audit entry: `python scripts/aas.py audit-add --workspace <ws> --actor approvals --event approved --detail "approval_id=APR-001 action=pytest"` |
-| `audit-verify` | Verify hash-chain integrity (exits `1` on tampering): `python scripts/aas.py audit-verify --workspace <ws>` |
-| `estimate` | Record token-range estimate (`light`, `ordinary`, `heavy`) and reserve: `python scripts/aas.py estimate --task-type feature --heaviness ordinary --workspace <ws>` |
-| `redact` | Redact secret patterns from text before display/logging: `python scripts/aas.py redact --text "..."` |
+| `init` · `status` · `checkpoint` · `resume` | Create `.aas/`, inspect stage/round/findings, save a checkpoint (`--stage --round --file --finding`), restore the latest one |
+| `ledger-check` · `ledger-record` | Fingerprint an action (`--action-type --payload --cwd --file`): `hit` / `blocked` (prior failure) / `miss`; record `--result success\|fail` |
+| `approve` | Full gate: policy preflight → ledger → user decision → fingerprint binding → audit. `--action-id APR-001 --decision <user's answer>` or `--method chat --chat-reply "<user's literal reply>"` (must be exactly `Approve APR-001`). Default decision is `unanswered` → fail closed |
+| `grant` · `revoke` · `permissions` | Least-privilege permission records (`file_read`, `file_write`, `network`, `shell`) |
+| `audit-add` · `audit-verify` | Append to / verify the hash-chained audit log (verify exits `1` on tampering) |
+| `estimate` | Token range and reserve for `light` / `ordinary` / `heavy` work |
+| `health` | Workspace writable, state valid, `--tool` present, `--port` free (exit `1` if unhealthy) |
+| `classify-error` | `transient` (retry 2s/4s/8s, max 3) vs `deterministic` (change approach) + error fingerprint |
+| `breaker` | Circuit breaker: `--round --heaviness --attempt REV-001=3 --history 5,5,5 --token-used/--token-cap --money-used/--money-cap` (exit `1` when tripped) |
+| `cache-clear` · `bugtest-add` · `bugtest-list` · `findings` | Review cache reset, pinned bug tests, and compact ≤5-line finding report from a JSON file |
+| `deploy-gate` | Secret scan + `--confirmed` + approval for one `--destination`; returns `release_approved` (it does not deploy) |
+| `redact` | Redact secret patterns from text |
 
 ### 6.2 `scripts/policy_check.py` — Command Preflight Guard
 
@@ -189,6 +193,23 @@ python scripts/policy_check.py --command "<single-command>" --cwd <working-dir> 
 ```
 
 Blocks: working folders outside workspace, command chaining (`;`, `&&`, `||`, `|`, backticks, `$()`), path traversal (`..`), symlink escapes, delete commands, downloaders (`curl`, `wget`, `iwr`, etc.), inline script flags (`-c`, `-e`, `--eval`, `-EncodedCommand`), hidden execution, unresolved env-var paths, and system mutators (`sudo`, `reg`, `systemctl`, etc.).
+
+### 6.3 `scripts/index.py` — File/Dependency Index & Change Tracking
+
+`scan` (hash + static import graph) · `impact --target <file-or-symbol>` (dependents and tests) · `changed` (vs. last review checkpoint, then index) · `record-change` · `context-write --body-file <draft.md>` · `context-verify` (exit `1` when `.aas/context.md` is stale). The graph is static: dynamic imports and config-driven wiring may be missed.
+
+### 6.4 `scripts/checks.py` — Deterministic Checks (cheapest first)
+
+```sh
+python scripts/checks.py --workspace <ws> --list                                   # exact commands to preview; runs nothing
+python scripts/checks.py --workspace <ws> --only tests --decision approve          # after the user approves that command
+```
+
+Runs lint → typecheck → tests → build (whatever the project defines), then the env-var and contract checks. Without `--decision approve` every command is `blocked` (fail closed). Smoke testing is reported as `skipped` unless the agent runs the app through approved commands. Logs are trimmed to the first error plus the last 30 lines; commands time out after 15 minutes.
+
+### 6.5 `scripts/secret_scan.py` — Secret Scan
+
+`python scripts/secret_scan.py --workspace <ws>` scans code, config, logs, and git history and reports kind/file/line only (never values). Git-ignored `.env*` files are skipped and listed in `skipped_gitignored_env`; any `.env*` file that would be committed is scanned. Exit `1` when anything is found.
 
 ---
 

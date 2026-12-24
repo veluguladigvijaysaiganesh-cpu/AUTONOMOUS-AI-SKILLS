@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Local state, action ledger, checkpoints, estimates, and tamper-evident audit."""
+"""Local state, action ledger, checkpoints, approvals, recovery helpers, and tamper-evident audit."""
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -14,6 +16,23 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+@functools.lru_cache(maxsize=None)
+def _sibling(name: str):
+    """Load a sibling script module once (policy_check, secret_scan)."""
+    path = Path(__file__).resolve().parent / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"aas_{name}", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def chat_approves(reply: str | None, action_id: str) -> bool:
+    """True only for an exact 'Approve <ACTION-ID>' reply (no negation, no prefix matches)."""
+    if not reply:
+        return False
+    return re.fullmatch(rf"\s*approve\s+{re.escape(action_id)}\s*[.!]?\s*", reply, re.IGNORECASE) is not None
 
 
 def now() -> str:
@@ -325,14 +344,8 @@ def evaluate_approval(
     chat_reply: str | None = None,
 ) -> dict:
     """Enforce policy preflight, ledger binding, and fail-closed approval rules."""
-    import importlib.util
-    pc_path = Path(__file__).resolve().parent / "policy_check.py"
-    spec = importlib.util.spec_from_file_location("policy_check", pc_path)
-    pc_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pc_mod)
-
     if action_type == "shell":
-        policy = pc_mod.check(payload, str(cwd), str(workspace))
+        policy = _sibling("policy_check").check(payload, str(cwd), str(workspace))
         if policy["decision"] == "block":
             audit_log(workspace, "approvals", "policy_block", f"action_id={action_id} reason={policy['reason']}")
             return {"allowed": False, "status": "policy_blocked", "reason": policy["reason"], "ran": False}
@@ -354,7 +367,7 @@ def evaluate_approval(
 
     if approval_method == "chat":
         expected_phrase = f"Approve {action_id}"
-        if not chat_reply or expected_phrase.lower() not in chat_reply.lower():
+        if not chat_approves(chat_reply, action_id):
             audit_log(workspace, "approvals", "denied", f"action_id={action_id} reason=missing_chat_approval_phrase")
             return {"allowed": False, "status": "unapproved", "reason": f"reply with '{expected_phrase}' to approve", "fingerprint": fp, "ran": False}
         decision = "approve"
@@ -522,12 +535,7 @@ def check_circuit_breaker(
 
 
 def pre_commit_secret_scan(workspace: str | Path) -> dict:
-    import importlib.util
-    ss_path = Path(__file__).resolve().parent / "secret_scan.py"
-    spec = importlib.util.spec_from_file_location("secret_scan", ss_path)
-    ss_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ss_mod)
-    return ss_mod.scan_all(workspace)
+    return _sibling("secret_scan").scan_all(workspace)
 
 
 def deploy_gate(
@@ -540,7 +548,11 @@ def deploy_gate(
     approval_method: str = "prompt",
     chat_reply: str | None = None,
 ) -> dict:
-    """Enforce secret scan, explicit confirmation, approval gate, and audit logging before delivery/deploy/push."""
+    """Gate (not perform) a delivery/deploy/push: secret scan, explicit confirmation, approval, audit.
+
+    Returns status 'release_approved'. The agent performs the release afterwards and logs the
+    real outcome with `audit-add --actor deploy --event release`.
+    """
     scan = pre_commit_secret_scan(workspace)
     if not scan["clean"]:
         audit_log(workspace, "deploy", "deploy_blocked", f"destination={destination} reason=secret_scan_failed count={len(scan['findings'])}")
@@ -563,8 +575,64 @@ def deploy_gate(
     if not gate["allowed"]:
         return gate
 
-    audit_log(workspace, "deploy", "release", f"destination={destination} action_type={action_type} status=approved")
-    return {"allowed": True, "status": "deployed", "destination": destination, "ran": True}
+    audit_log(workspace, "deploy", "release_approved", f"destination={destination} action_type={action_type}")
+    return {"allowed": True, "status": "release_approved", "destination": destination, "ran": True}
+
+
+# --- CLI wrappers so every documented helper is reachable without inline `python -c` (blocked by policy) ---
+
+def _emit(obj: dict, ok: bool = True) -> int:
+    print(json.dumps(obj, separators=(",", ":")))
+    return 0 if ok else 1
+
+
+def cmd_approve(a) -> int:
+    res = evaluate_approval(
+        a.workspace, a.action_type, a.payload, a.cwd, a.file or [],
+        action_id=a.action_id, approved_fingerprint=a.approved_fingerprint,
+        decision=a.decision, approval_method=a.method, chat_reply=a.chat_reply,
+    )
+    return _emit(res, res["allowed"])
+
+
+def cmd_health(a) -> int:
+    res = health_check(a.workspace, a.tool or [], a.port)
+    return _emit(res, res["healthy"])
+
+
+def cmd_classify_error(a) -> int:
+    res = classify_error(redact(a.message))
+    res["retry_backoff_seconds"] = [2, 4, 8] if res["class"] == "transient" else []
+    res["advice"] = ("retry with backoff, max 3 attempts" if res["class"] == "transient"
+                     else "do not repeat the same action; change approach")
+    return _emit(res)
+
+
+def cmd_breaker(a) -> int:
+    attempts = {}
+    for item in a.attempt or []:
+        fid, _, n = item.partition("=")
+        attempts[fid] = int(n or 0)
+    history = [int(x) for x in a.history.split(",") if x.strip()] if a.history else []
+    res = check_circuit_breaker(
+        a.round, heaviness=a.heaviness, finding_attempts=attempts, open_counts_history=history,
+        token_used=a.token_used, token_cap=a.token_cap, money_used=a.money_used,
+        money_cap=a.money_cap, round_cap=a.round_cap,
+    )
+    return _emit(res, not res["tripped"])
+
+
+def cmd_findings(a) -> int:
+    data = json.loads(Path(working_folder(a.file, a.workspace)).read_text(encoding="utf-8"))
+    return _emit({"findings": [redact(line) for line in format_findings(data, a.limit)]})
+
+
+def cmd_deploy_gate(a) -> int:
+    res = deploy_gate(
+        a.workspace, a.destination, action_type=a.action_type, confirmed=a.confirmed,
+        decision=a.decision, approval_method=a.method, chat_reply=a.chat_reply,
+    )
+    return _emit(res, res["allowed"])
 
 
 def parser() -> argparse.ArgumentParser:
@@ -589,17 +657,40 @@ def parser() -> argparse.ArgumentParser:
     add("grant", cmd_grant, **{"--workspace": {"required": True}, "--subject": {"required": True}, "--permission": {"required": True}, "--scope": {}})
     add("revoke", cmd_revoke, **{"--workspace": {"required": True}, "--subject": {"required": True}, "--permission": {}, "--reason": {}})
     add("permissions", cmd_permissions, **{"--workspace": {"required": True}, "--subject": {}})
+    decisions = {"choices": ["approve", "deny", "cancel", "timeout", "unanswered"], "default": "unanswered",
+                 "help": "the user's actual decision; never chosen by the agent"}
+    methods = {"choices": ["prompt", "chat", "none"], "default": "prompt"}
+    add("approve", cmd_approve, **{**common, "--action-id": {"required": True}, "--decision": decisions,
+                                   "--method": methods, "--chat-reply": {}, "--approved-fingerprint": {}})
+    add("health", cmd_health, **{"--workspace": {"required": True}, "--tool": {"action": "append"}, "--port": {"type": int}})
+    add("classify-error", cmd_classify_error, **{"--message": {"required": True}})
+    add("breaker", cmd_breaker, **{"--round": {"type": int, "required": True},
+                                   "--heaviness": {"choices": ["light", "ordinary", "heavy"], "default": "ordinary"},
+                                   "--attempt": {"action": "append", "help": "FINDING_ID=N fix attempts"},
+                                   "--history": {"help": "comma-separated open-finding counts per round"},
+                                   "--token-used": {"type": int, "default": 0}, "--token-cap": {"type": int},
+                                   "--money-used": {"type": float, "default": 0.0}, "--money-cap": {"type": float},
+                                   "--round-cap": {"type": int}})
+    add("cache-clear", lambda a: _emit({"cleared": cache_clear(a.workspace)}), **{"--workspace": {"required": True}})
+    add("bugtest-add", lambda a: (bugtest_add(a.workspace, a.finding_id, a.test_path, a.description), _emit({"added": True}))[1],
+        **{"--workspace": {"required": True}, "--finding-id": {"required": True}, "--test-path": {"required": True}, "--description": {"required": True}})
+    add("bugtest-list", lambda a: _emit({"bugtests": bugtest_list(a.workspace)}), **{"--workspace": {"required": True}})
+    add("findings", cmd_findings, **{"--workspace": {"required": True}, "--file": {"required": True, "help": "JSON list of findings inside the workspace"},
+                                     "--limit": {"type": int, "default": 5}})
+    add("deploy-gate", cmd_deploy_gate, **{"--workspace": {"required": True}, "--destination": {"required": True},
+                                           "--action-type": {"default": "deploy"}, "--confirmed": {"action": "store_true"},
+                                           "--decision": decisions, "--method": methods, "--chat-reply": {}})
     return p
 
 
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
     try:
-        args.func(args)
+        rc = args.func(args)
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(json.dumps({"error": str(exc)}), file=sys.stderr)
         return 2
-    return 0
+    return rc if isinstance(rc, int) else 0
 
 
 if __name__ == "__main__":

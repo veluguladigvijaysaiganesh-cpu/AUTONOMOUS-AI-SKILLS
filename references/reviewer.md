@@ -32,7 +32,14 @@ Run `scripts/checks.py` in order, **cheapest first**:
 6. Contract check (where possible)
 7. Smoke test (start the real app, call every route, load every page)
 
-Output is compact JSON with logs trimmed to the **first error plus the last 30 lines**. Every command goes through the Section 4 approval flow and the ledger.
+Output is compact JSON with logs trimmed to the **first error plus the last 30 lines**. Every command goes through the `approvals.md` flow and the ledger:
+
+```sh
+python scripts/checks.py --workspace <ws> --list                              # exact commands for the ACTION PREVIEW; runs nothing
+python scripts/checks.py --workspace <ws> --only tests --decision approve     # one approved command at a time
+```
+
+Without the user's `approve`, commands report `blocked` (fail closed). `skipped` means the tool or a smoke runner is missing — report it, never count it as passed.
 
 Run `scripts/secret_scan.py` to scan code, config, logs, and git history for API keys, tokens, and passwords (file and line only; never print secret values). Keys must come only from environment variables or a secret store, never hard-coded, logged, or sent to client-side code. Also run dependency vulnerability scans and static flaw scans (injection, unsafe file access, unvalidated input) when the tools exist and the user approves.
 
@@ -60,15 +67,15 @@ id | check | file:line | expected | actual | snippet (<=20 lines) | likely scope
 ```
 
 - Merge duplicates.
-- Send **at most 5 findings per round**, highest severity first.
+- Send **at most 5 findings per round**, highest severity first (`python scripts/aas.py findings --workspace <ws> --file <findings.json>` merges, sorts, and caps them).
 - Never send raw logs.
-- **Result cache (`review_cache` table):** key results by file hash and check version. Skip files whose own hash and dependency hashes are unchanged. Clear the cache when the plan or contract changes.
+- **Result cache (`review_cache` table):** key results by file hash and check version. Skip files whose own hash and dependency hashes are unchanged. Clear the cache when the plan or contract changes (`aas.py cache-clear`).
 
 ---
 
 ## 5. Regression Prevention & Test Quality
 
-- Write a **failing test for each bug before fixing it** and keep it in the suite (`bugtests` table).
+- Write a **failing test for each bug before fixing it** and keep it in the suite (`aas.py bugtest-add --finding-id REV-001 --test-path <path> --description "..."`).
 - After a fix, run the **affected tests first**, then the **full suite**. Always run the **full suite before exit**.
 - If a fix **raises the number of failing checks**, roll back to the last checkpoint (`aas.py resume`) and try a different approach.
 - Check test quality: every contract route covered, every fixed bug pinned, no trivially passing tests.
@@ -79,6 +86,6 @@ id | check | file:line | expected | actual | snippet (<=20 lines) | likely scope
 
 Loop: **Builder fixes → deterministic checks run → Reviewer checks → findings go back → repeat.**
 
-- **Exit only when every check passes with zero failing checks:** tests, linters, builds, connections between parts, full end-to-end run, all security checks, and (for media) copyright/policy check.
+- **Exit only when every check passes with zero failing checks:** tests, linters, builds, connections between parts, full end-to-end run, all security checks, and (for media) copyright/policy check. That state is the `APPROVED` review decision: `checks.py` reports `passed: true`, `secret_scan.py` reports `clean: true`, and no finding is open. Any `skipped` check must be named in the report.
 - Never exit early on partial success and never deliver a project with a known failing check.
-- If a round cap or circuit breaker triggers first (`recovery.md`), stop and report clearly what is still failing.
+- If a round cap or circuit breaker triggers first (`recovery.md`, `aas.py breaker`), stop and report clearly what is still failing.

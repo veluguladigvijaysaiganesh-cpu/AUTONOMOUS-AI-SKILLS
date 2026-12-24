@@ -2,7 +2,7 @@
 
 A modular, workspace-scoped agent skill pack for taking a plain prompt or engineering task through research, tool recommendations, policy/approval gates, scoped implementation, independent review, incident recovery, and controlled deployment.
 
-It pairs eight on-demand specialist role skills in `references/` with deterministic local tooling in `scripts/`: workspace checkpoints, an action ledger, a hash-chained audit log, token-range estimates, secret redaction, and a conservative shell policy checker.
+It pairs eight on-demand specialist role skills in `references/` with deterministic local tooling in `scripts/`: workspace checkpoints, an action ledger, an approval gate, a hash-chained audit log, a static dependency index, a fail-closed check runner, a secret scanner, recovery helpers (health, retry classification, circuit breaker), and a conservative shell policy checker.
 
 ## Repository Structure
 
@@ -62,10 +62,15 @@ python -m pytest -q
 
 ## Privacy & Local State
 
-This skill has no telemetry or network upload code. `scripts/aas.py` reads and writes only inside `<workspace>/.aas/` (`state.json` and `aas.db`) and hashes workspace-local input files only. `scripts/policy_check.py` resolves paths to enforce workspace boundaries without reading or modifying external files.
+This skill has no telemetry or network upload code. What each script touches:
 
-Common secret patterns are redacted automatically before persisting state, ledger entries, or audit rows, though pattern matching is not exhaustive — always supply secrets via environment variables and keep them out of CLI arguments and workspace files. To remove all skill-created state from a project, delete `<workspace>/.aas/`.
+- `aas.py` and `index.py` read workspace files and write only inside `<workspace>/.aas/` (`state.json`, `aas.db`, `context.md`).
+- `policy_check.py` only resolves paths; it never reads or writes file contents.
+- `secret_scan.py` reads workspace text files and runs `git log -p` / `git check-ignore` locally. It reports kind, file, and line — never secret values.
+- `checks.py` **executes the project's own lint/test/build commands** in the workspace, and only after the user's approval (it fails closed by default). Those commands may do whatever the project's code does, so preview them with `--list` first.
+
+Common secret patterns are redacted before state, ledger, audit, and check output are stored, though pattern matching is not exhaustive — supply secrets via environment variables and keep them out of CLI arguments and tracked files. To remove all skill-created state from a project, delete `<workspace>/.aas/`.
 
 ## Commands
 
-See `python scripts/aas.py --help`, `python scripts/policy_check.py --help`, and [**references/GUIDE.md**](./references/GUIDE.md) for full CLI usage. A `policy_check.py` block cannot be overridden by user approval.
+See `python scripts/<script>.py --help` and [**references/GUIDE.md**](./references/GUIDE.md) §6 for full CLI usage. A `policy_check.py` block cannot be overridden by user approval.

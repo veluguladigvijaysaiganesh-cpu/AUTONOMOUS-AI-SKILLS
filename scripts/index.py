@@ -71,7 +71,7 @@ def ensure_tables(cx: sqlite3.Connection) -> None:
 
 def connect_db(workspace: str | Path) -> sqlite3.Connection:
     root = Path(workspace).expanduser().resolve()
-    db_path = root / ".aas" / "aas.db"
+    db_path = resolve_inside_workspace(root / ".aas" / "aas.db", root)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     cx = sqlite3.connect(db_path)
     cx.row_factory = sqlite3.Row
@@ -205,30 +205,29 @@ def find_impact(workspace: str | Path, target: str) -> dict:
         all_files = {r["path"]: dict(r) for r in cx.execute("SELECT * FROM files").fetchall()}
         all_deps = cx.execute("SELECT source, target, kind FROM deps").fetchall()
 
+    dependents_of: dict[str, set[str]] = {}
+    for row in all_deps:
+        dependents_of.setdefault(row["target"], set()).add(row["source"])
+
     direct_dependents: set[str] = set()
     if target_norm in all_files:
         queue = [target_norm]
         seen = {target_norm}
         while queue:
-            cur = queue.pop(0)
-            for row in all_deps:
-                if row["target"] == cur and row["source"] not in seen:
-                    seen.add(row["source"])
-                    direct_dependents.add(row["source"])
-                    queue.append(row["source"])
+            cur = queue.pop()
+            for src in dependents_of.get(cur, ()):
+                if src not in seen:
+                    seen.add(src)
+                    direct_dependents.add(src)
+                    queue.append(src)
     else:
         # Symbol/function name lookup across indexed workspace files
         pattern = re.compile(rf"\b{re.escape(target)}\b")
-        matching_files = []
         for rel in all_files:
             p = root / rel
             if p.is_file() and pattern.search(p.read_text(encoding="utf-8", errors="replace")):
-                matching_files.append(rel)
-        for mf in matching_files:
-            direct_dependents.add(mf)
-            for row in all_deps:
-                if row["target"] == mf:
-                    direct_dependents.add(row["source"])
+                direct_dependents.add(rel)
+                direct_dependents.update(dependents_of.get(rel, ()))
 
     dependents = sorted(f for f in direct_dependents if all_files.get(f, {}).get("purpose") != "test")
     tests = sorted(f for f in direct_dependents if all_files.get(f, {}).get("purpose") == "test")
@@ -258,7 +257,9 @@ def find_changed(workspace: str | Path) -> dict:
             p = Path(dirpath) / fname
             disk_hashes[rel_posix(p, root)] = file_hash(p)
 
-    ref = baseline if baseline else indexed
+    # Reference = last full index, overridden by the last review checkpoint's hashes.
+    # (Checkpoints usually hash only the files touched, so they must not be the sole baseline.)
+    ref = {**indexed, **baseline}
     changed = sorted(p for p, h in disk_hashes.items() if p in ref and ref[p] != h)
     added = sorted(p for p in disk_hashes if p not in ref)
     deleted = sorted(p for p in ref if p not in disk_hashes)
@@ -326,6 +327,13 @@ def parser() -> argparse.ArgumentParser:
     s_rec.add_argument("--hash-before", default="")
     s_rec.add_argument("--hash-after", default="")
     s_rec.add_argument("--summary", required=True)
+
+    s_cw = sub.add_parser("context-write")
+    s_cw.add_argument("--workspace", required=True)
+    s_cw.add_argument("--body-file", required=True, help="draft context markdown inside the workspace")
+
+    s_cv = sub.add_parser("context-verify")
+    s_cv.add_argument("--workspace", required=True)
     return p
 
 
@@ -342,6 +350,13 @@ def main(argv=None) -> int:
             out = record_change(
                 args.workspace, args.step, args.path, args.hash_before, args.hash_after, args.summary
             )
+        elif args.command == "context-write":
+            body_path = resolve_inside_workspace(args.body_file, args.workspace)
+            out = write_context(args.workspace, body_path.read_text(encoding="utf-8"))
+        elif args.command == "context-verify":
+            out = verify_context(args.workspace)
+            print(json.dumps(out))
+            return 0 if out["valid"] else 1
         else:
             raise ValueError(f"unknown command: {args.command}")
         print(json.dumps(out))

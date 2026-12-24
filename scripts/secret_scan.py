@@ -40,7 +40,18 @@ def scan_text(text: str, location: str, commit: str | None = None) -> list[dict]
     return findings
 
 
-def scan_workspace_files(workspace: str | Path) -> tuple[list[dict], int]:
+def _git_ignored(root: Path, rel: str) -> bool:
+    """True when the path is ignored by git (so it will not be committed or pushed)."""
+    if not (root / ".git").exists():
+        return False
+    try:
+        proc = subprocess.run(["git", "check-ignore", "-q", rel], cwd=root, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return proc.returncode == 0
+
+
+def scan_workspace_files(workspace: str | Path, skipped: list[str] | None = None) -> tuple[list[dict], int]:
     root = Path(workspace).expanduser().resolve()
     findings: list[dict] = []
     scanned = 0
@@ -51,8 +62,13 @@ def scan_workspace_files(workspace: str | Path) -> tuple[list[dict], int]:
             if p.name == ".env.example":
                 continue
             if p.suffix.lower() in SCAN_EXTS or p.name.startswith(".env") or p.name.endswith(".log"):
-                scanned += 1
                 rel = p.relative_to(root).as_posix()
+                # Local, git-ignored .env files are the intended home for secrets; never committed.
+                if p.name.startswith(".env") and _git_ignored(root, rel):
+                    if skipped is not None:
+                        skipped.append(rel)
+                    continue
+                scanned += 1
                 text = p.read_text(encoding="utf-8", errors="replace")
                 findings.extend(scan_text(text, rel))
     return findings, scanned
@@ -67,6 +83,7 @@ def scan_git_history(workspace: str | Path) -> tuple[list[dict], bool]:
         cwd=root,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         errors="replace",
     )
     if proc.returncode != 0:
@@ -96,13 +113,15 @@ def scan_git_history(workspace: str | Path) -> tuple[list[dict], bool]:
 
 
 def scan_all(workspace: str | Path) -> dict:
-    file_findings, scanned = scan_workspace_files(workspace)
+    skipped: list[str] = []
+    file_findings, scanned = scan_workspace_files(workspace, skipped)
     git_findings, git_scanned = scan_git_history(workspace)
     all_findings = file_findings + git_findings
     return {
         "clean": len(all_findings) == 0,
         "findings": all_findings,
         "scanned_files": scanned,
+        "skipped_gitignored_env": skipped,
         "git_history_scanned": git_scanned,
     }
 

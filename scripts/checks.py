@@ -15,6 +15,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aas  # noqa: E402
 
 IGNORE_DIRS = {".git", ".aas", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".pytest_cache"}
+TRACKED_EXTS = {".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".json", ".toml", ".cfg", ".ini", ".yaml", ".yml", ".lock"}
+CONTRACT_PATH_EXTS = {"py", "js", "jsx", "ts", "tsx", "mjs", "cjs", "json", "toml", "yaml", "yml", "sql", "html", "css", "md", "go", "rs", "java", "rb", "php", "sh"}
+COMMAND_TIMEOUT_SECONDS = 900
 ENV_READ_RE = re.compile(
     r"""(?:os\.environ(?:\.get)?\s*[\[(]\s*|os\.getenv\s*\(\s*|process\.env\.)['"]?([A-Z][A-Z0-9_]{1,})"""
 )
@@ -53,7 +56,8 @@ def check_env_vars(workspace: str | Path) -> dict:
         for line in env_example.read_text(encoding="utf-8", errors="replace").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
-                declared.add(line.split("=", 1)[0].strip())
+                key = line.split("=", 1)[0].strip()
+                declared.add(key[len("export "):].strip() if key.startswith("export ") else key)
 
     referenced: set[str] = set()
     for dirpath, dirnames, filenames in os.walk(root):
@@ -82,9 +86,12 @@ def check_contract(workspace: str | Path) -> dict:
     if not contract.is_file():
         return {"name": "contract_check", "status": "skipped", "reason": "no .aas/contract.md"}
     text = contract.read_text(encoding="utf-8", errors="replace")
-    # Check backticked relative file paths mentioned in contract
-    mentioned = set(re.findall(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`", text))
-    missing = sorted(p for p in mentioned if not (root / p).exists() and not p.startswith(".env"))
+    # Check backticked relative file paths (known source/config extensions only, to avoid URLs/versions)
+    mentioned = {
+        m for m in re.findall(r"`([A-Za-z0-9_./-]+\.([A-Za-z0-9]+))`", text)
+        if m[1].lower() in CONTRACT_PATH_EXTS
+    }
+    missing = sorted(p for p, _ in mentioned if not (root / p).exists() and not p.startswith(".env"))
     return {
         "name": "contract_check",
         "status": "passed" if not missing else "failed",
@@ -99,7 +106,7 @@ def run_gated_command(
     *,
     exec_args: list[str] | None = None,
     files: list[str] | None = None,
-    decision: str = "approve",
+    decision: str | None = None,
     approval_method: str = "prompt",
     chat_reply: str | None = None,
 ) -> dict:
@@ -119,22 +126,28 @@ def run_gated_command(
     if gate["status"] == "ledger_hit":
         return {"name": name, "status": "passed", "cached": True, "command": command}
 
-    parts = exec_args if exec_args is not None else command.split()
-    if not shutil.which(parts[0]) and parts[0] not in ("python", "python3"):
+    parts = list(exec_args if exec_args is not None else command.split())
+    resolved = shutil.which(parts[0])  # resolves npm -> npm.cmd on Windows
+    if not resolved:
         return {"name": name, "status": "skipped", "reason": f"tool not found: {parts[0]}"}
+    parts[0] = resolved
 
-    proc = subprocess.run(parts, cwd=workspace, capture_output=True, text=True)
-    combined = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
-    result_str = "success" if proc.returncode == 0 else "fail"
+    try:
+        proc = subprocess.run(parts, cwd=workspace, capture_output=True, text=True,
+                              errors="replace", timeout=COMMAND_TIMEOUT_SECONDS)
+        returncode, combined = proc.returncode, (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+    except subprocess.TimeoutExpired:
+        returncode, combined = 124, f"timeout after {COMMAND_TIMEOUT_SECONDS}s"
+    result_str = "success" if returncode == 0 else "fail"
     aas.cmd_ledger_record(type("Args", (), {
         "workspace": str(workspace), "action_type": "shell",
         "payload": command, "cwd": str(workspace), "file": files or [], "result": result_str,
     })())
     return {
         "name": name,
-        "status": "passed" if proc.returncode == 0 else "failed",
-        "returncode": proc.returncode,
-        "output": trim_log(combined),
+        "status": "passed" if returncode == 0 else "failed",
+        "returncode": returncode,
+        "output": aas.redact(trim_log(combined)),
     }
 
 
@@ -144,50 +157,61 @@ def _workspace_input_files(root: Path) -> list[str]:
         dirnames[:] = [d for d in dirnames if d not in IGNORE_DIRS]
         for fname in filenames:
             p = Path(dirpath) / fname
-            if p.suffix.lower() in {".py", ".js", ".ts", ".jsx", ".tsx", ".json", ".toml"}:
+            if p.suffix.lower() in TRACKED_EXTS or p.name == ".env.example":
                 found.append(str(p))
     return sorted(found)
+
+
+def planned_commands(workspace: str | Path) -> list[dict]:
+    """Exact commands run_all_checks would execute, cheapest first (for ACTION PREVIEW)."""
+    root = Path(workspace).expanduser().resolve()
+    ptype = detect_project_type(root)
+    cmds: list[dict] = []
+    if ptype == "python":
+        if shutil.which("ruff"):
+            cmds.append({"name": "lint", "command": "ruff check .", "exec_args": None})
+        if shutil.which("mypy"):
+            cmds.append({"name": "typecheck", "command": "mypy .", "exec_args": None})
+        cmds.append({"name": "tests", "command": "python -m pytest -q",
+                     "exec_args": [sys.executable, "-B", "-m", "pytest", "-q"]})
+    elif ptype == "node":
+        scripts = json.loads((root / "package.json").read_text(encoding="utf-8")).get("scripts", {})
+        for name in ("lint", "typecheck", "test", "build"):
+            if name in scripts:
+                cmds.append({"name": name, "command": f"npm run {name}", "exec_args": None})
+    return cmds
 
 
 def run_all_checks(
     workspace: str | Path,
     *,
-    decision: str = "approve",
+    decision: str | None = None,
     approval_method: str = "prompt",
     chat_reply: str | None = None,
     smoke_fn=None,
+    only: list[str] | None = None,
 ) -> dict:
+    """Run checks cheapest first. Fails closed: without the user's 'approve' decision, commands are blocked."""
     root = Path(workspace).expanduser().resolve()
     ptype = detect_project_type(root)
     results: list[dict] = []
     tracked_files = _workspace_input_files(root)
 
-    if ptype == "python":
-        cmds: list[tuple[str, str, list[str] | None]] = []
-        if shutil.which("ruff"):
-            cmds.append(("lint", "ruff check .", None))
-        if shutil.which("mypy"):
-            cmds.append(("typecheck", "mypy .", None))
-        cmds.append(("tests", "python -m pytest -q", [sys.executable, "-B", "-m", "pytest", "-q"]))
-        for name, cmd, exec_args in cmds:
-            results.append(run_gated_command(
-                root, name, cmd, exec_args=exec_args, files=tracked_files,
-                decision=decision, approval_method=approval_method, chat_reply=chat_reply,
-            ))
-    elif ptype == "node":
-        pkg = json.loads((root / "package.json").read_text(encoding="utf-8"))
-        scripts = pkg.get("scripts", {})
-        for name in ("lint", "typecheck", "test", "build"):
-            if name in scripts:
-                results.append(run_gated_command(
-                    root, name, f"npm run {name}", files=tracked_files,
-                    decision=decision, approval_method=approval_method, chat_reply=chat_reply,
-                ))
+    for cmd in planned_commands(root):
+        if only and cmd["name"] not in only:
+            continue
+        results.append(run_gated_command(
+            root, cmd["name"], cmd["command"], exec_args=cmd["exec_args"], files=tracked_files,
+            decision=decision, approval_method=approval_method, chat_reply=chat_reply,
+        ))
 
     results.append(check_env_vars(root))
     results.append(check_contract(root))
 
-    if smoke_fn is not None:
+    if smoke_fn is None:
+        results.append({"name": "smoke_test", "status": "skipped",
+                        "reason": "no smoke runner provided; start the app and call every route via approved commands"})
+    else:
         try:
             smoke_res = smoke_fn(root)
             results.append({"name": "smoke_test", **smoke_res})
@@ -195,10 +219,12 @@ def run_all_checks(
             results.append({"name": "smoke_test", "status": "failed", "output": trim_log(str(exc))})
 
     failing = [r for r in results if r["status"] in ("failed", "blocked")]
+    skipped = [r["name"] for r in results if r["status"] == "skipped"]
     return {
         "project_type": ptype,
         "passed": len(failing) == 0,
         "failing_count": len(failing),
+        "skipped": skipped,
         "checks": results,
     }
 
@@ -206,9 +232,19 @@ def run_all_checks(
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--workspace", required=True)
-    p.add_argument("--decision", default="approve")
+    p.add_argument("--list", action="store_true", help="print the exact commands to preview; run nothing")
+    p.add_argument("--decision", choices=["approve", "deny", "cancel", "timeout", "unanswered"], default="unanswered",
+                   help="the user's actual decision for the previewed commands (default fails closed)")
+    p.add_argument("--method", choices=["prompt", "chat", "none"], default="prompt")
+    p.add_argument("--chat-reply")
+    p.add_argument("--only", action="append", help="run only this named check (repeatable); one approval per command")
     a = p.parse_args(argv)
-    out = run_all_checks(a.workspace, decision=a.decision)
+    if a.list:
+        cmds = [{"name": c["name"], "command": c["command"]} for c in planned_commands(a.workspace)]
+        print(json.dumps({"commands": cmds}, separators=(",", ":")))
+        return 0
+    out = run_all_checks(a.workspace, decision=a.decision, approval_method=a.method,
+                         chat_reply=a.chat_reply, only=a.only)
     print(json.dumps(out, separators=(",", ":")))
     return 0 if out["passed"] else 1
 

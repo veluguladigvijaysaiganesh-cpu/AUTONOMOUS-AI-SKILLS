@@ -7,7 +7,7 @@
 | **Inputs** | `.aas/contract.md`, `.aas/context.md`, `.aas/research.md`, `index.py impact` output |
 | **Outputs** | Small diffs, `.aas/contract.md`, `.aas/context.md` (with content hash), `changes` rows, checkpoints |
 | **Handoffs** | `reviewer.md`, `approvals.md`, `recovery.md`, `orchestrator.md` |
-| **Scripts** | `scripts/index.py` (`scan`, `impact`, `changed`, `record-change`), `scripts/aas.py` (`checkpoint`, `ledger-check`, `ledger-record`, `audit-add`), `scripts/policy_check.py` |
+| **Scripts** | `scripts/index.py` (`scan`, `impact`, `changed`, `record-change`, `context-write`, `context-verify`), `scripts/aas.py` (`approve`, `checkpoint`, `ledger-check`, `ledger-record`, `audit-add`), `scripts/policy_check.py` |
 
 > Inherits Shared Operating Rules, Seven Mandatory Boundaries, Canonical Vocabulary, and Standard Handoff Contract from [`GUIDE.md`](./GUIDE.md).
 
@@ -29,8 +29,8 @@ There is **one** builder agent for the entire project: frontend, backend, APIs, 
    - Exact file path where each part lives
 2. **`.aas/context.md` (with content hash):**
    - Goal, stack, structure, key decisions, and pointer to `.aas/contract.md`
-   - Store a SHA-256 content hash (`<!-- context-hash: <sha256> -->`).
-   - Both Builder and Reviewer read `.aas/context.md` first instead of replaying conversation history.
+   - Write it with `python scripts/index.py context-write --workspace <ws> --body-file <draft.md>`; it stores a SHA-256 content hash (`<!-- context-hash: <sha256> -->`).
+   - Both Builder and Reviewer read `.aas/context.md` first instead of replaying conversation history; `index.py context-verify` exits `1` if it was edited without refreshing the hash.
    - Rebuild `.aas/context.md` and refresh its hash **only** when the plan or structure changes.
 
 ---
@@ -47,7 +47,7 @@ There is **one** builder agent for the entire project: frontend, backend, APIs, 
 
 ## 4. Approval, Ledger, Checkpoint & Verification Rules
 
-- **Section 4 approval flow:** every command and file action goes through `approvals.md` (`policy_check.py` + exact `ACTION PREVIEW` + user approval). Use the operation ledger (`aas.py ledger-check` / `ledger-record`) so identical actions are not repeated.
+- **Approval flow:** every command and file action goes through `approvals.md` (exact `ACTION PREVIEW`, then `aas.py approve` with the user's decision). The ledger inside `approve` stops identical actions from repeating; record each outcome with `aas.py ledger-record`.
 - **After every step:**
   1. Run `python scripts/aas.py checkpoint --workspace <ws> --stage build --round <n> --file <changed-file>`
   2. Record the edit in the `changes` table via `python scripts/index.py record-change`
@@ -70,5 +70,7 @@ python scripts/index.py scan --workspace <ws>
 python scripts/index.py impact --workspace <ws> --target <file-or-symbol>
 python scripts/index.py changed --workspace <ws>
 python scripts/index.py record-change --workspace <ws> --step <step> --path <file> --hash-before <h1_or_empty> --hash-after <h2_or_empty> --summary "<terse summary>"
+python scripts/index.py context-write --workspace <ws> --body-file <draft.md>
+python scripts/index.py context-verify --workspace <ws>
 python scripts/aas.py checkpoint --workspace <ws> --stage build --round <n> --file <ws>/<file>
 ```

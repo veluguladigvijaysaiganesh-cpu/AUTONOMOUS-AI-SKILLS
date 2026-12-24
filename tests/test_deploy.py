@@ -52,10 +52,10 @@ def test_audit_entry_logged_for_each_deployment(workspace, capsys):
         workspace, "youtube:public", action_type="upload", confirmed=True, decision="approve"
     )
     assert res["allowed"] is True
-    assert res["status"] == "deployed"
+    assert res["status"] == "release_approved"
 
     with aas.connect(workspace) as cx:
-        rows = cx.execute("SELECT actor, event, detail FROM audit WHERE event='release'").fetchall()
+        rows = cx.execute("SELECT actor, event, detail FROM audit WHERE event='release_approved'").fetchall()
     assert len(rows) == 1
     assert rows[0]["actor"] == "deploy"
     assert "youtube:public" in rows[0]["detail"]

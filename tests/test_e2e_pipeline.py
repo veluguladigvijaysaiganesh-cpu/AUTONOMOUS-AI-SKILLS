@@ -64,7 +64,7 @@ def test_end_to_end_pipeline_from_plain_prompt(tmp_path, capsys):
     breaker = aas.check_circuit_breaker(1, heaviness="light")
     assert breaker["tripped"] is False
 
-    chk = checks.run_all_checks(ws)
+    chk = checks.run_all_checks(ws, decision="approve")
     assert chk["passed"] is True
     assert chk["failing_count"] == 0
 
@@ -75,7 +75,7 @@ def test_end_to_end_pipeline_from_plain_prompt(tmp_path, capsys):
     # 7. Delivery & deployment (Section 7)
     dep = aas.deploy_gate(ws, "github:main", action_type="git_push", confirmed=True, decision="approve")
     assert dep["allowed"] is True
-    assert dep["status"] == "deployed"
+    assert dep["status"] == "release_approved"
 
     capsys.readouterr()
     assert aas.main(["audit-verify", "--workspace", str(ws)]) == 0

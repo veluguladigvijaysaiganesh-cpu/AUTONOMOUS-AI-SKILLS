@@ -25,13 +25,13 @@ def test_deliberately_broken_part_detected_fixed_rechecked(workspace):
     (workspace / "test_calc.py").write_text(
         "from calc import add\n\ndef test_add():\n    assert add(2, 3) == 5\n", encoding="utf-8"
     )
-    first = checks.run_all_checks(workspace)
+    first = checks.run_all_checks(workspace, decision="approve")
     assert first["passed"] is False
     assert first["failing_count"] >= 1
 
     # Fix and recheck
     (workspace / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
-    second = checks.run_all_checks(workspace)
+    second = checks.run_all_checks(workspace, decision="approve")
     assert second["passed"] is True, second
     assert second["failing_count"] == 0
 
@@ -63,7 +63,7 @@ def test_rollback_of_worse_fix_and_resume_after_forced_stop(workspace):
         "from app import f\n\ndef test_one():\n    assert f() == 1\n\ndef test_two():\n    assert isinstance(f(), int)\n",
         encoding="utf-8",
     )
-    baseline = checks.run_all_checks(workspace)
+    baseline = checks.run_all_checks(workspace, decision="approve")
     assert baseline["passed"] is True
 
     # Save checkpoint before risky edit
@@ -75,7 +75,7 @@ def test_rollback_of_worse_fix_and_resume_after_forced_stop(workspace):
 
     # Worse fix breaks everything; simulate forced stop / rollback
     mod.write_text("def f():\n    return 'broken'\n", encoding="utf-8")
-    worse = checks.run_all_checks(workspace)
+    worse = checks.run_all_checks(workspace, decision="approve")
     assert worse["failing_count"] > baseline["failing_count"]
 
     aas.cmd_resume(type("Args", (), {"workspace": str(workspace)})())
@@ -83,7 +83,7 @@ def test_rollback_of_worse_fix_and_resume_after_forced_stop(workspace):
     restored = aas.state_read(workspace)
     assert restored["stage"] == "review"
     assert restored["round"] == 1
-    assert checks.run_all_checks(workspace)["passed"] is True
+    assert checks.run_all_checks(workspace, decision="approve")["passed"] is True
 
 
 def test_review_cache_skips_unchanged_and_clears(workspace):

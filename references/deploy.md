@@ -7,7 +7,7 @@
 | **Inputs** | `.aas/contract.md`, `.aas/state.json`, `checks.py` & `secret_scan.py` results, target destination |
 | **Outputs** | Security-gated delivery report, rewritten docs, pre-commit secret scan, deployment & audit entries |
 | **Handoffs** | `approvals.md` (fresh approval per push/deploy/upload), `recovery.md` (failed deploy), `orchestrator.md` |
-| **Scripts** | `scripts/secret_scan.py`, `scripts/checks.py`, `scripts/aas.py` (`deploy_gate`, `pre_commit_secret_scan`, `audit-add`, `ledger-check`, `ledger-record`), `scripts/policy_check.py` |
+| **Scripts** | `scripts/secret_scan.py`, `scripts/checks.py`, `scripts/aas.py` (`deploy-gate`, `approve`, `audit-add`, `ledger-record`), `scripts/policy_check.py` |
 
 > Inherits Shared Operating Rules, Seven Mandatory Boundaries, Canonical Vocabulary, and Standard Handoff Contract from [`GUIDE.md`](./GUIDE.md).
 
@@ -48,8 +48,8 @@ Before delivering documentation, run **one short rewriting pass**:
 - **Do nothing until the user explicitly confirms.**
 - Credentials come **only** from environment variables or the tool's secret store — never from code. Use short-lived, minimal-scope tokens.
 - Every `git push`, deployment, upload, and external data transfer requires its own **fresh approval** (`approvals.md`) showing exact scope and destination.
-- Run a **pre-commit secret scan** (`secret_scan.py` / `aas.pre_commit_secret_scan`) before committing or pushing.
-- Log every deployment in the audit log (`aas.py audit-add --actor deploy --event release ...`).
+- Gate each release with `python scripts/aas.py deploy-gate --workspace <ws> --destination <e.g. github:main> --action-type <git_push|deploy|upload> --confirmed --decision <user's answer>`. It runs the pre-commit secret scan, requires the explicit confirmation, applies the approval, and returns `release_approved` (exit `1` otherwise). It does **not** deploy.
+- After the real release, log the actual outcome: `aas.py audit-add --actor deploy --event release --detail "destination=... status=<succeeded|failed>"`.
 
 ---
 
@@ -65,7 +65,7 @@ Before delivering documentation, run **one short rewriting pass**:
   - Suggested privacy setting
 - Keep all metadata honest and matched to the video (no misleading titles or tags).
 - Show everything to the user for **approval and editing** before uploading.
-- Confirm only that the Section 6 **copyright and policy check passed** (never claim guaranteed platform clearance).
+- Confirm only that the `reviewer.md` **copyright and policy check passed** (never claim guaranteed platform clearance).
 - Ask whether to **publish now** or **schedule** for a date, time, and time zone of the user's choice:
   - Use YouTube's scheduled publishing
   - Show the scheduled time for confirmation
